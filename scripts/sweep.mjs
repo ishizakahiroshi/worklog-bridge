@@ -10,8 +10,8 @@
 // multiple sibling repos sit next to each other, this scans all of them.
 //
 // Writes:
-//   docs/local/sweep-report_YYYY-MM-DD/sweep.json    (raw aggregate)
-//   docs/local/sweep-report_YYYY-MM-DD/sweep.txt     (text summary)
+//   docs/local/sweep-report_YYYY-MM-DD/sweep.json    (aggregate, matched values masked)
+//   docs/local/sweep-report_YYYY-MM-DD/sweep.txt     (text summary, matched values masked)
 //
 // Exits 0 always (report-only).
 
@@ -19,6 +19,21 @@ import { readdirSync, statSync, existsSync, mkdirSync, writeFileSync } from 'nod
 import { spawnSync } from 'node:child_process';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+// Same masking policy as secrets-scan.mjs: never retain or print the matched
+// value itself, only its length and first/last character. Masking happens
+// here, before the scan result is kept in the aggregate, so the terminal
+// output and both report files only ever see the masked form.
+function maskMatch(matched) {
+  const s = String(matched);
+  if (s.length <= 2) return `<${s.length} chars, masked>`;
+  return `${s[0]}...${s[s.length - 1]} <${s.length} chars, masked>`;
+}
+
+function maskHit(hit) {
+  if (!hit || typeof hit !== 'object') return hit;
+  return { ...hit, matched: maskMatch(hit.matched ?? '') };
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = dirname(__dirname);
@@ -66,11 +81,14 @@ for (const { name, path } of dirs) {
   }
   let data;
   try { data = JSON.parse(r.stdout); }
-  catch (e) {
-    console.log(`  JSON parse error: ${e.message}`);
-    aggregate.repos.push({ repo: name, error: `parse: ${e.message}`, raw_stdout: r.stdout.slice(0, 500) });
+  catch {
+    console.log('  JSON parse error');
+    // Do not keep the unparsed stdout or the parse error message (which
+    // quotes a fragment of it): either may contain unmasked matched values.
+    aggregate.repos.push({ repo: name, error: 'parse: invalid JSON from secrets-scan' });
     continue;
   }
+  if (Array.isArray(data.hits)) data.hits = data.hits.map(maskHit);
   const hits = data.hits || [];
   console.log(`  ${String(hits.length).padStart(4)} hits   (${data.scanned} files scanned)`);
   aggregate.repos.push({ repo: name, ...data });
