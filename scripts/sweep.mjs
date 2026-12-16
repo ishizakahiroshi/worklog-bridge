@@ -13,17 +13,110 @@
 //   docs/local/sweep-report_YYYY-MM-DD/sweep.json    (raw aggregate)
 //   docs/local/sweep-report_YYYY-MM-DD/sweep.txt     (text summary)
 //
-// Exits 0 always (report-only).
+// Exits 0 always (report-only); 2 only if parent_dir does not exist.
+// A repo counts as "checked" only when the child exits 0 (dry-run) AND prints
+// valid JSON; anything else is reported as a check failure, never as [OK].
 
 import { readdirSync, statSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = dirname(__dirname);
 const SCAN_SCRIPT = join(__dirname, 'secrets-scan.mjs');
+const SCAN_ARGS = ['--all-tracked', '--dry-run', '--format=json'];
 
+// secrets-scan.mjs exit codes: 0 = scanned (hits or not, under --dry-run),
+// 1 = hits with --block (never passed here), 2 = config/usage error.
+// Anything other than 0 means the child did not complete a dry-run scan as
+// expected, so its stdout is not trusted even if it parses as JSON.
+export const VALID_EXIT_CODES = Object.freeze([0]);
+
+// Classify one child-process result into a repo entry.
+// Entries with `error` count as "check failed"; others as "checked".
+export function classifyScan(name, r) {
+  if (r.error) {
+    return { repo: name, error: r.error.message || String(r.error) };
+  }
+  if (!VALID_EXIT_CODES.includes(r.status)) {
+    const how = r.status === null ? `signal ${r.signal || 'unknown'}` : `exit ${r.status}`;
+    const detail = (r.stderr || '').trim();
+    return { repo: name, error: `unexpected ${how}${detail ? `: ${detail}` : ''}` };
+  }
+  let data;
+  try { data = JSON.parse(r.stdout); }
+  catch (e) {
+    return { repo: name, error: `parse: ${e.message}`, raw_stdout: String(r.stdout ?? '').slice(0, 500) };
+  }
+  if (!data || typeof data !== 'object' || !Array.isArray(data.hits)) {
+    return { repo: name, error: 'parse: JSON has no hits array' };
+  }
+  return { repo: name, ...data };
+}
+
+export function summarize(repos) {
+  let totalHits = 0;
+  let totalFiles = 0;
+  const reposChecked = [];
+  const reposFailed = [];
+  const reposWithHits = [];
+  for (const r of repos) {
+    if (r.error) { reposFailed.push(r); continue; }
+    reposChecked.push(r);
+    totalHits += r.hits.length;
+    totalFiles += (r.scanned || 0);
+    if (r.hits.length > 0) reposWithHits.push(r);
+  }
+  return { targets: repos.length, reposChecked, reposFailed, reposWithHits, totalHits, totalFiles };
+}
+
+// Overall verdict so "0 hits" is never read as "all clear" when nothing,
+// or not everything, was actually checked.
+export function verdict(s) {
+  if (s.targets === 0) return 'NO TARGETS (nothing was checked)';
+  if (s.reposFailed.length > 0) return `INCOMPLETE (${s.reposFailed.length} of ${s.targets} repos not checked)`;
+  if (s.reposWithHits.length > 0) return 'HITS FOUND';
+  return 'CLEAN (all targets checked, 0 hits)';
+}
+
+export function summaryLines(s) {
+  return [
+    `Targets     : ${s.targets}`,
+    `Checked OK  : ${s.reposChecked.length}`,
+    `Check failed: ${s.reposFailed.length}`,
+    `With hits   : ${s.reposWithHits.length}`,
+    `Files       : ${s.totalFiles}  (checked repos only)`,
+    `Hits total  : ${s.totalHits}  (checked repos only)`,
+    `Result      : ${verdict(s)}`,
+  ];
+}
+
+export function statusLine(r) {
+  if (r.error) return `  [ERR] ${r.repo}: ${r.error}`;
+  const flag = r.hits.length > 0 ? '[HIT]' : '[OK ]';
+  return `  ${flag} ${r.repo}: ${r.hits.length} hits / ${r.scanned} files`;
+}
+
+export function runScan(path) {
+  return spawnSync('node', [SCAN_SCRIPT, ...SCAN_ARGS], {
+    cwd: path, encoding: 'utf8', shell: false, timeout: 60000,
+  });
+}
+
+export function sweepRepos(dirs, scan = runScan, log = (s) => process.stdout.write(s)) {
+  const repos = [];
+  for (const { name, path } of dirs) {
+    log(`  [${name}]`.padEnd(40));
+    const entry = classifyScan(name, scan(path));
+    if (entry.error) log(`  ERROR: ${entry.error}\n`);
+    else log(`  ${String(entry.hits.length).padStart(4)} hits   (${entry.scanned} files scanned)\n`);
+    repos.push(entry);
+  }
+  return repos;
+}
+
+function main() {
 const PARENT = process.argv[2] || process.env.SWEEP_ROOT || resolve(REPO_ROOT, '..');
 const today = new Date().toISOString().slice(0, 10);
 const REPORT_DIR = join(REPO_ROOT, 'docs', 'local', `sweep-report_${today}`);
@@ -51,46 +144,14 @@ const aggregate = {
   generated_at: new Date().toISOString(),
   parent_dir: PARENT,
   scan_script: SCAN_SCRIPT,
-  repos: [],
+  repos: sweepRepos(dirs),
 };
-
-for (const { name, path } of dirs) {
-  process.stdout.write(`  [${name}]`.padEnd(40));
-  const r = spawnSync('node', [SCAN_SCRIPT, '--all-tracked', '--dry-run', '--format=json'], {
-    cwd: path, encoding: 'utf8', shell: false, timeout: 60000,
-  });
-  if (r.error || r.status === 2) {
-    console.log(`  ERROR: ${r.error?.message || r.stderr}`);
-    aggregate.repos.push({ repo: name, error: r.error?.message || r.stderr || `exit ${r.status}` });
-    continue;
-  }
-  let data;
-  try { data = JSON.parse(r.stdout); }
-  catch (e) {
-    console.log(`  JSON parse error: ${e.message}`);
-    aggregate.repos.push({ repo: name, error: `parse: ${e.message}`, raw_stdout: r.stdout.slice(0, 500) });
-    continue;
-  }
-  const hits = data.hits || [];
-  console.log(`  ${String(hits.length).padStart(4)} hits   (${data.scanned} files scanned)`);
-  aggregate.repos.push({ repo: name, ...data });
-}
 
 // === Summary ===
 console.log('\n=== Summary ===');
-let totalHits = 0;
-let totalFiles = 0;
-const reposWithHits = [];
-for (const r of aggregate.repos) {
-  if (r.error) continue;
-  totalHits += (r.hits?.length || 0);
-  totalFiles += (r.scanned || 0);
-  if (r.hits && r.hits.length > 0) reposWithHits.push(r);
-}
-console.log(`Repos       : ${aggregate.repos.length}`);
-console.log(`Files       : ${totalFiles}`);
-console.log(`Hits total  : ${totalHits}`);
-console.log(`Repos hit   : ${reposWithHits.length}`);
+const s = summarize(aggregate.repos);
+const { reposWithHits } = s;
+for (const line of summaryLines(s)) console.log(line);
 
 if (reposWithHits.length > 0) {
   console.log('\n=== Detail (repos with hits) ===');
@@ -120,16 +181,9 @@ const txtLines = [];
 txtLines.push(`Sweep report — ${aggregate.generated_at}`);
 txtLines.push(`Parent: ${PARENT}`);
 txtLines.push('');
-txtLines.push(`Repos: ${aggregate.repos.length}  Files: ${totalFiles}  Hits: ${totalHits}  Repos-hit: ${reposWithHits.length}`);
+for (const line of summaryLines(s)) txtLines.push(line);
 txtLines.push('');
-for (const r of aggregate.repos) {
-  if (r.error) {
-    txtLines.push(`  [ERR] ${r.repo}: ${r.error}`);
-  } else {
-    const flag = (r.hits?.length || 0) > 0 ? '[HIT]' : '[OK ]';
-    txtLines.push(`  ${flag} ${r.repo}: ${r.hits?.length || 0} hits / ${r.scanned} files`);
-  }
-}
+for (const r of aggregate.repos) txtLines.push(statusLine(r));
 txtLines.push('');
 for (const r of reposWithHits) {
   txtLines.push(`--- ${r.repo} ---`);
@@ -142,3 +196,8 @@ const txtPath = join(REPORT_DIR, 'sweep.txt');
 writeFileSync(txtPath, txtLines.join('\n'));
 
 console.log(`\nReport written to:\n  ${jsonPath}\n  ${txtPath}`);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main();
+}
